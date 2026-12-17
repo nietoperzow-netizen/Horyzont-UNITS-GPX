@@ -1,0 +1,6 @@
+{
+  "name": "Horyzont UNITS GPX",
+  "description": "A sophisticated GPS/GPX simulator for Traccar servers. Simulate moving grupus of devices and tactical units using GPX.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
