@@ -4,6 +4,10 @@ import net from 'node:net';
 
 const REQUEST_TIMEOUT_MS = 8000;
 const MAX_BODY_BYTES = 16 * 1024;
+const MAX_URL_BYTES = 2048;
+const TRACKER_CODE_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
+const MAX_PAST_TIME_SECONDS = 24 * 60 * 60;
+const MAX_FUTURE_TIME_SECONDS = 5 * 60;
 
 type VercelRequest = IncomingMessage & {
   body?: unknown;
@@ -156,99 +160,168 @@ async function validateRelayServerUrl(rawServerUrl: unknown): Promise<URL> {
   return parsed;
 }
 
+function parseRetryAfterSeconds(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(3600, secs);
+    }
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const delta = Math.ceil((parsedDate - Date.now()) / 1000);
+    if (delta > 0) {
+      return Math.min(3600, delta);
+    }
+  }
+  return undefined;
+}
+
 export default async function handler(req: VercelRequest, res: ServerResponse) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
-    return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+    return sendJson(res, 405, { ok: false, status: 405, serverStatus: 'error', error: 'Method Not Allowed' });
   }
 
   try {
     const body = await readJsonBody(req);
     const {
       serverUrl,
+      method,
       deviceId,
       lat,
       lon,
       timestamp,
       time,
-      speed, // expected in m/s from frontend
-      bearing,
-      alt,
+      speed, // m/s (omit if unknown)
+      bearing, // 0..360 (omit if unknown)
+      alt, // meters -500..10000 (omit if unknown)
       altitude,
-      batt
+      batt // 0..100 (omit if unknown)
     } = body;
 
-    if (typeof deviceId !== 'string' || !deviceId.trim() || deviceId.trim().length > 128) {
-      return sendJson(res, 400, { ok: false, error: 'Nieprawidłowy identyfikator urządzenia (id).' });
+    // GPS Relay only accepts HTTP GET
+    if (typeof method === 'string' && method.trim().toUpperCase() !== 'GET') {
+      return sendJson(res, 405, {
+        ok: false,
+        status: 405,
+        method: 'GET',
+        serverStatus: 'error',
+        error: 'Serwer GPS Relay przyjmuje wyłącznie żądania HTTP GET (405).'
+      });
+    }
+
+    const cleanId = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!TRACKER_CODE_REGEX.test(cleanId)) {
+      return sendJson(res, 400, {
+        ok: false,
+        status: 400,
+        serverStatus: 'error',
+        error: 'Nieprawidłowy kod trackera (id): dozwolone litery, cyfry, . _ : - (maks. 64 znaki).'
+      });
     }
 
     const numLat = Number(lat);
     const numLon = Number(lon);
     if (!Number.isFinite(numLat) || numLat < -90 || numLat > 90 || !Number.isFinite(numLon) || numLon < -180 || numLon > 180) {
-      return sendJson(res, 400, { ok: false, error: 'Nieprawidłowe współrzędne geograficzne (-90..90, -180..180).' });
+      return sendJson(res, 400, {
+        ok: false,
+        status: 400,
+        serverStatus: 'error',
+        error: 'Nieprawidłowe współrzędne geograficzne (-90..90, -180..180).'
+      });
     }
 
-    // Node_GPS_Relay rejects lat=0 and lon=0 (Null Island)
+    // GPS Relay rejects lat=0 and lon=0 (400)
     if (numLat === 0 && numLon === 0) {
-      return sendJson(res, 400, { ok: false, error: 'Współrzędne 0,0 są odrzucane przez serwer (brak pozycji).' });
+      return sendJson(res, 400, {
+        ok: false,
+        status: 400,
+        serverStatus: 'error',
+        error: 'Współrzędne 0,0 są odrzucane przez serwer (brak sygnału GPS).'
+      });
     }
 
-    // Time/timestamp: epoch seconds (< 1e11)
+    // Time/timestamp: epoch seconds (< 1e11) or milliseconds; must be fresh (-24h .. +5m)
+    const nowSeconds = Math.floor(Date.now() / 1000);
     const rawTime = time ?? timestamp;
-    const numTimestamp = Number.isFinite(Number(rawTime)) && Number(rawTime) > 0
-      ? Math.floor(Number(rawTime))
-      : Math.floor(Date.now() / 1000);
+    let numTimestamp = nowSeconds;
+    if (rawTime !== undefined && rawTime !== null && String(rawTime).trim() !== '') {
+      const parsedTime = Number(rawTime);
+      if (!Number.isFinite(parsedTime) || parsedTime <= 0) {
+        return sendJson(res, 400, {
+          ok: false,
+          status: 400,
+          serverStatus: 'error',
+          error: 'Nieprawidłowy znacznik czasu (time).'
+        });
+      }
+      const epochSec = parsedTime < 1e11 ? Math.floor(parsedTime) : Math.floor(parsedTime / 1000);
+      if (epochSec < nowSeconds - MAX_PAST_TIME_SECONDS || epochSec > nowSeconds + MAX_FUTURE_TIME_SECONDS) {
+        return sendJson(res, 400, {
+          ok: false,
+          status: 400,
+          serverStatus: 'error',
+          error: 'Znacznik czasu poza dopuszczalnym oknem (-24h / +5 min).'
+        });
+      }
+      numTimestamp = epochSec;
+    }
 
     const parsedUrl = await validateRelayServerUrl(serverUrl);
 
-    // Node_GPS_Relay expects /osmand endpoint. If path is empty or '/', append /osmand
-    let targetPath = parsedUrl.pathname;
-    if (!targetPath || targetPath === '/') {
-      targetPath = '/osmand';
-    } else if (!targetPath.endsWith('/osmand') && targetPath.endsWith('/')) {
-      targetPath = `${targetPath}osmand`;
-    }
+    // Strip trailing slashes; if root path, default to /osmand
+    const cleanPath = parsedUrl.pathname.replace(/\/+$/, '');
+    const targetPath = cleanPath || '/osmand';
 
-    // Build Node_GPS_Relay query string (id, lat, lon, time, alt, speed, bearing, batt)
+    // Build exact GET query string: required id, lat, lon, time; optional alt, speed, bearing, batt (omitted when absent)
     const params = new URLSearchParams();
-    params.set('id', deviceId.trim());
+    params.set('id', cleanId);
     params.set('lat', String(Math.round(numLat * 1000000) / 1000000));
     params.set('lon', String(Math.round(numLon * 1000000) / 1000000));
     params.set('time', String(numTimestamp));
 
-    // Optional altitude in meters (-500..10000)
     const resolvedAlt = alt ?? altitude;
-    if (resolvedAlt !== undefined && resolvedAlt !== null && Number.isFinite(Number(resolvedAlt))) {
+    if (resolvedAlt !== undefined && resolvedAlt !== null && resolvedAlt !== '' && Number.isFinite(Number(resolvedAlt))) {
       const numAlt = Math.min(10000, Math.max(-500, Number(resolvedAlt)));
       params.set('alt', String(Math.round(numAlt * 10) / 10));
     }
 
-    // Optional speed in m/s (0..1000)
-    if (speed !== undefined && speed !== null && Number.isFinite(Number(speed))) {
+    if (speed !== undefined && speed !== null && speed !== '' && Number.isFinite(Number(speed))) {
       const numSpeed = Math.min(1000, Math.max(0, Number(speed)));
       params.set('speed', String(Math.round(numSpeed * 1000) / 1000));
     }
 
-    // Optional bearing (0..360)
-    if (bearing !== undefined && bearing !== null && Number.isFinite(Number(bearing))) {
-      let numBearing = Math.min(360, Math.max(0, Number(bearing)));
+    if (bearing !== undefined && bearing !== null && bearing !== '' && Number.isFinite(Number(bearing))) {
+      let numBearing = ((Number(bearing) % 360) + 360) % 360;
       if (numBearing === 360) numBearing = 0;
       params.set('bearing', String(Math.round(numBearing * 10) / 10));
     }
 
-    // Optional battery (0..100)
-    if (batt !== undefined && batt !== null && Number.isFinite(Number(batt))) {
+    if (batt !== undefined && batt !== null && batt !== '' && Number.isFinite(Number(batt))) {
       const numBatt = Math.min(100, Math.max(0, Number(batt)));
       params.set('batt', String(Math.round(numBatt * 10) / 10));
     }
 
     const targetEndpoint = `${parsedUrl.origin}${targetPath}?${params.toString()}`;
+    if (Buffer.byteLength(targetEndpoint, 'utf8') > MAX_URL_BYTES) {
+      return sendJson(res, 414, {
+        ok: false,
+        status: 414,
+        method: 'GET',
+        serverStatus: 'error',
+        error: 'Adres żądania przekracza limit 2048 bajtów (414).',
+        targetEndpoint
+      });
+    }
 
-    // Node_GPS_Relay ONLY accepts HTTP GET
+    // GPS Relay ONLY accepts HTTP GET with parameters in query string (no body)
     const upstreamRes = await fetch(targetEndpoint, {
       method: 'GET',
       headers: {
-        'Accept': 'application/json, text/plain, */*'
+        Accept: 'application/json'
       },
       redirect: 'manual',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
@@ -257,38 +330,50 @@ export default async function handler(req: VercelRequest, res: ServerResponse) {
     const responseText = await upstreamRes.text().catch(() => '');
     let payload: Record<string, any> = {};
     try {
-      payload = JSON.parse(responseText);
+      payload = responseText ? JSON.parse(responseText) : {};
     } catch {
       payload = { raw: responseText };
     }
 
     if (upstreamRes.ok) {
-      // 200 OK: could be { status: "ok" } or { status: "ignored", reason: "brak aktywnej operacji..." }
-      const serverStatus = payload.status === 'ok' ? 'ok' : payload.status === 'ignored' ? 'ignored' : 'ok';
+      const serverStatus = payload.status === 'ignored' ? 'ignored' : 'ok';
       return sendJson(res, 200, {
         ok: true,
         status: upstreamRes.status,
         method: 'GET',
         serverStatus,
-        reason: payload.reason,
+        reason: typeof payload.reason === 'string' ? payload.reason : undefined,
         targetEndpoint
       });
     }
 
-    // Upstream error response (400, 404, 405, 414, 429, 500)
-    const errorReason = payload.reason || payload.error || `HTTP ${upstreamRes.status}: ${upstreamRes.statusText}`;
+    const retryAfterSeconds = upstreamRes.status === 429
+      ? parseRetryAfterSeconds(upstreamRes.headers.get('retry-after')) ?? 15
+      : undefined;
+
+    if (retryAfterSeconds !== undefined) {
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+    }
+
+    const errorReason =
+      payload.reason ||
+      payload.error ||
+      `HTTP ${upstreamRes.status}: ${upstreamRes.statusText || 'Błąd serwera'}`;
+
     return sendJson(res, upstreamRes.status, {
       ok: false,
       status: upstreamRes.status,
       method: 'GET',
       serverStatus: 'error',
       error: errorReason,
+      reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+      retryAfterSeconds,
       targetEndpoint
     });
   } catch (error: any) {
     const message = error?.name === 'TimeoutError'
       ? 'Przekroczono czas oczekiwania na odpowiedź serwera GPS Relay.'
       : (error?.message || 'Nie udało się połączyć z serwerem GPS Relay.');
-    return sendJson(res, 500, { ok: false, error: message });
+    return sendJson(res, 502, { ok: false, status: 502, serverStatus: 'error', error: message });
   }
 }

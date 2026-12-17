@@ -33,7 +33,13 @@ import {
   UnitRouteMode
 } from './types';
 import { DEFAULT_CONFIG, DIAGNOSTIC_POINTS } from './constants';
-import { sendLocationUpdate, testConnection, normalizeTraccarServerUrl, calculateBearing } from './services/traccarService';
+import {
+  sendLocationUpdate,
+  testConnection,
+  normalizeTraccarServerUrl,
+  calculateBearing,
+  TraccarTxError
+} from './services/traccarService';
 import {
   BATTERY_TIER_RANGES,
   clampBatteryToTier,
@@ -71,7 +77,7 @@ import RoutesCollectionTab from './components/RoutesCollectionTab';
 import TrackerCard from './components/TrackerCard';
 import { TacticalUnitCard } from './components/TacticalUnitCard';
 import { TacticalUnitModal } from './components/TacticalUnitModal';
-import ServerConfigTab from './components/ServerConfigTab';
+import ServerConfigTab, { TransmitterTelemetry } from './components/ServerConfigTab';
 import LogsTab from './components/LogsTab';
 import { MapHudOverlay, DrawingTargetBanner } from './components/MapHudOverlay';
 import { WelcomeModal, SaveRouteModal, ShareModal, TourOverlay } from './components/AppModals';
@@ -306,6 +312,7 @@ const App: React.FC = () => {
 
   // Diagnostic Mode State
   const [testModeActive, setTestModeActive] = useState(false);
+  const [lastTxTelemetry, setLastTxTelemetry] = useState<TransmitterTelemetry | null>(null);
 
   // GitHub Routes Import Modal State
   const [showGithubModal, setShowGithubModal] = useState(false);
@@ -318,6 +325,7 @@ const App: React.FC = () => {
   const [tourRect, setTourRect] = useState<DOMRect | null>(null);
 
   const simulationTimersRef = useRef<{ [key: string]: ReturnType<typeof setTimeout> }>({});
+  const rateLimitCooldownRef = useRef<{ [key: string]: number }>({});
   const testTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Persistence Effects
@@ -457,33 +465,66 @@ const App: React.FC = () => {
     let diagIndex = 0;
     const runDiagnosticStep = async () => {
       const point = DIAGNOSTIC_POINTS[diagIndex];
+      const nextDiagPoint = DIAGNOSTIC_POINTS[(diagIndex + 1) % DIAGNOSTIC_POINTS.length];
+      const diagBearing = calculateBearing(point.lat, point.lon, nextDiagPoint.lat, nextDiagPoint.lon);
       const testId = activeTestDeviceIdRef.current;
+      let nextDelayMs = 3000;
+
       addLog(`[TEST] Wysyłanie GET (${testId}): ${point.time}...`, 'info');
-      
+
       try {
         const result = await sendLocationUpdate(
           configRef.current.serverUrl,
           testId,
           point,
           18, // 18 km/h = 5 m/s
-          0,
-          100,
-          'GET'
+          diagBearing,
+          100
         );
+
+        setLastTxTelemetry({
+          timestamp: new Date(),
+          deviceId: testId,
+          status: result.status,
+          serverStatus: result.serverStatus,
+          reason: result.reason,
+          targetEndpoint: result.targetEndpoint
+        });
 
         if (result.ok) {
           if (result.serverStatus === 'ignored') {
-            addLog(`[TEST] Serwer odebrał (${testId}) → status: zignorowano (kod nie jest jeszcze zarejestrowany w operacji Horyzontu)`, 'info');
+            addLog(`[TEST] Serwer odebrał (${testId}) → status: ignored (kod nie jest jeszcze zarejestrowany w operacji Horyzontu)`, 'info');
           } else {
             addLog(`[TEST] Sukces: Serwer zaakceptował pozycję (${testId}, ${result.speedMps} m/s) → status: ok`, 'success');
           }
         }
       } catch (err: any) {
-        addLog(`[TEST Błąd] (${testId}) ${err?.message || 'Błąd sieci'}`, 'error');
+        const txErr = err instanceof TraccarTxError ? err : null;
+        setLastTxTelemetry({
+          timestamp: new Date(),
+          deviceId: testId,
+          status: txErr?.status,
+          serverStatus: 'error',
+          error: err?.message || 'Błąd sieci',
+          targetEndpoint: txErr?.targetEndpoint,
+          retryAfterSeconds: txErr?.retryAfterSeconds
+        });
+
+        if (txErr?.status === 429) {
+          const waitSec = txErr.retryAfterSeconds ?? 15;
+          nextDelayMs = waitSec * 1000;
+          addLog(`[TEST 429] Limit pakietów dla ${testId}. Odczekiwanie ${waitSec}s (Retry-After).`, 'error');
+        } else if (txErr?.isClientError) {
+          addLog(`[TEST ${txErr.status}] Błąd trwały (${testId}): ${txErr.message}. Zatrzymano test (bez ponawiania).`, 'error');
+          setTestModeActive(false);
+          return;
+        } else {
+          addLog(`[TEST Błąd] (${testId}) ${err?.message || 'Błąd sieci'}`, 'error');
+        }
       }
 
       diagIndex = (diagIndex + 1) % DIAGNOSTIC_POINTS.length;
-      testTimerRef.current = setTimeout(runDiagnosticStep, 2000);
+      testTimerRef.current = setTimeout(runDiagnosticStep, nextDelayMs);
     };
 
     runDiagnosticStep();
@@ -502,18 +543,28 @@ const App: React.FC = () => {
     if (!normalized) {
       return { ok: false, error: 'Adres serwera nie może być pusty.' };
     }
-    const method = configRef.current.httpMethod === 'POST' ? 'POST' : 'GET';
-    const nextConfig = { ...configRef.current, serverUrl: normalized, httpMethod: method };
+    const nextConfig = { ...configRef.current, serverUrl: normalized, httpMethod: 'GET' as const };
     configRef.current = nextConfig;
     setConfig(nextConfig);
 
     const testId = activeTestDeviceIdRef.current;
-    addLog(`[SERWER] Zatwierdzono adres ${normalized} (${method}, test ID: ${testId})...`, 'info');
-    const result = await testConnection(normalized, testId, method);
+    addLog(`[SERWER] Zatwierdzono adres ${normalized} (GET /osmand, test ID: ${testId})...`, 'info');
+    const result = await testConnection(normalized, testId);
+    setLastTxTelemetry({
+      timestamp: new Date(),
+      deviceId: testId,
+      status: result.status,
+      serverStatus: result.serverStatus ?? (result.ok ? 'ok' : 'error'),
+      reason: result.reason,
+      error: result.error,
+      targetEndpoint: result.targetEndpoint,
+      retryAfterSeconds: result.retryAfterSeconds
+    });
     if (result.ok) {
-      addLog(`[SERWER] Połączono z ${normalized} (${method} · HTTP ${result.status ?? 200}, ID: ${testId}).`, 'success');
+      const statusLabel = result.serverStatus === 'ignored' ? 'ignored' : 'ok';
+      addLog(`[SERWER] Połączono z ${normalized} (GET · HTTP ${result.status ?? 200}, status: ${statusLabel}, ID: ${testId}).`, 'success');
     } else {
-      addLog(`[SERWER] Błąd dla ${normalized} (${method}, ID: ${testId}): ${result.error || `HTTP ${result.status}`}`, 'error');
+      addLog(`[SERWER] Błąd dla ${normalized} (GET, ID: ${testId}): ${result.error || `HTTP ${result.status}`}`, 'error');
     }
     return result;
   };
@@ -667,7 +718,7 @@ const App: React.FC = () => {
             };
             return {
               ...merged,
-              httpMethod: merged.httpMethod === 'POST' ? 'POST' : 'GET'
+              httpMethod: 'GET'
             };
           });
         }
@@ -1595,10 +1646,10 @@ const App: React.FC = () => {
     addLog("Stopped and reset all trackers in group.", 'info');
   };
 
-  // Simulation Loop for Each Tracker (OsmAnd Protocol)
+  // Simulation Loop for Each Tracker (GPS Relay GET /osmand Protocol)
   useEffect(() => {
     const safeGlobalSpeed = Math.max(0.1, Number(config.speedMultiplier) || 1);
-    const safeInterval = Math.max(200, Number(config.interval) || 2000);
+    const safeInterval = Math.max(1000, Number(config.interval) || 15000);
 
     trackers.forEach(tracker => {
       const key = tracker.uid;
@@ -1608,6 +1659,7 @@ const App: React.FC = () => {
           clearTimeout(simulationTimersRef.current[key]);
           delete simulationTimersRef.current[key];
         }
+        delete rateLimitCooldownRef.current[key];
         return;
       }
 
@@ -1640,12 +1692,27 @@ const App: React.FC = () => {
             return;
           }
 
-          let bearing = 0;
+          // Reject (0,0) coordinates before sending (per GPS Relay protocol)
+          if (!Number.isFinite(point.lat) || !Number.isFinite(point.lon) || (point.lat === 0 && point.lon === 0)) {
+            addLog(`[${tracker.id}] Pominięto nieprawidłowy punkt (0,0) na indeksie ${tracker.currentIndex + 1}.`, 'error');
+            setTrackers(prev => prev.map(t => (t.uid === key && t.isRunning) ? {
+              ...t,
+              currentIndex: t.currentIndex + 1
+            } : t));
+            delete simulationTimersRef.current[key];
+            return;
+          }
+
+          // Compute bearing from next segment, or previous segment at end of route; omit if single-point route
+          let bearing: number | undefined;
           if (tracker.currentIndex < tracker.route.length - 1) {
             const nextPoint = tracker.route[tracker.currentIndex + 1];
             bearing = calculateBearing(point.lat, point.lon, nextPoint.lat, nextPoint.lon);
+          } else if (tracker.currentIndex > 0) {
+            const prevPoint = tracker.route[tracker.currentIndex - 1];
+            bearing = calculateBearing(prevPoint.lat, prevPoint.lon, point.lat, point.lon);
           }
-          
+
           const activeTier = tracker.batteryTier ?? inferBatteryTier(tracker.battery);
           const battery = computeNextSimulationBattery(
             activeTier,
@@ -1655,25 +1722,26 @@ const App: React.FC = () => {
             tracker.route.length
           );
 
-          let sendResult: { ok: boolean; serverStatus: 'ok' | 'ignored'; reason?: string; speedMps: number } | null = null;
           try {
-            sendResult = await sendLocationUpdate(
+            const sendResult = await sendLocationUpdate(
               configRef.current.serverUrl,
               tracker.id,
               point,
               speedKmh,
               bearing,
-              battery,
-              configRef.current.httpMethod
+              battery
             );
-          } catch (err: any) {
-            sendResult = null;
-            if (tracker.currentIndex % 5 === 0) {
-              addLog(`[${tracker.id}] Błąd nadawania: ${err?.message || 'Błąd sieci'}`, 'error');
-            }
-          }
 
-          if (sendResult && sendResult.ok) {
+            delete rateLimitCooldownRef.current[key];
+            setLastTxTelemetry({
+              timestamp: new Date(),
+              deviceId: tracker.id,
+              status: sendResult.status,
+              serverStatus: sendResult.serverStatus,
+              reason: sendResult.reason,
+              targetEndpoint: sendResult.targetEndpoint
+            });
+
             setTrackers(prev => prev.map(t => (t.uid === key && t.isRunning) ? {
               ...t,
               battery,
@@ -1681,29 +1749,52 @@ const App: React.FC = () => {
               lastSentTime: new Date(),
               currentIndex: t.currentIndex + 1
             } : t));
-            
-            if (tracker.currentIndex % 5 === 0) {
+
+            if (tracker.currentIndex === 0 || tracker.currentIndex % 5 === 0) {
               if (sendResult.serverStatus === 'ignored') {
-                addLog(`[${tracker.id}] Serwer: zignorowano (kod nie jest zarejestrowany w aktywnej operacji Horyzontu)`, 'info');
+                addLog(`[${tracker.id}] Serwer: ignored (${sendResult.reason || 'kod nie jest zarejestrowany w aktywnej operacji Horyzontu'})`, 'info');
               } else {
-                addLog(`[${tracker.id}] Wysłano pkt ${tracker.currentIndex + 1}/${tracker.route.length} (${sendResult.speedMps} m/s, bat: ${battery}%)`, 'success');
+                addLog(`[${tracker.id}] Wysłano pkt ${tracker.currentIndex + 1}/${tracker.route.length} (${sendResult.speedMps ?? 0} m/s, bat: ${battery}%)`, 'success');
               }
             }
-          } else {
-            setTrackers(prev => prev.map(t => (t.uid === key && t.isRunning) ? {
-              ...t,
-              currentIndex: t.currentIndex + 1
-            } : t));
+          } catch (err: any) {
+            const txErr = err instanceof TraccarTxError ? err : null;
+            setLastTxTelemetry({
+              timestamp: new Date(),
+              deviceId: tracker.id,
+              status: txErr?.status,
+              serverStatus: 'error',
+              error: err?.message || 'Błąd sieci',
+              targetEndpoint: txErr?.targetEndpoint,
+              retryAfterSeconds: txErr?.retryAfterSeconds
+            });
+
+            if (txErr?.status === 429) {
+              const waitSec = txErr.retryAfterSeconds ?? 15;
+              rateLimitCooldownRef.current[key] = Date.now() + waitSec * 1000;
+              addLog(`[${tracker.id}] Limit pakietów (429). Odczekiwanie ${waitSec}s (Retry-After).`, 'error');
+            } else if (txErr?.isClientError) {
+              // Never retry 4xx errors in a loop (400/404/405/414)
+              addLog(`[${tracker.id}] Błąd ${txErr.status}: ${txErr.message}. Zatrzymano tracker (brak ponawiania 4xx).`, 'error');
+              setTrackers(prev => prev.map(t => t.uid === key ? { ...t, isRunning: false } : t));
+            } else {
+              if (tracker.currentIndex === 0 || tracker.currentIndex % 5 === 0) {
+                addLog(`[${tracker.id}] Błąd nadawania (${txErr?.status ?? 'sieć'}): ${err?.message || 'Błąd sieci'}`, 'error');
+              }
+            }
           }
 
           delete simulationTimersRef.current[key];
         };
 
-        const delay = Math.max(200, safeInterval / effectiveMult);
+        // Respect 60 packets/min server limit (>= 1000ms) plus any active 429 Retry-After cooldown
+        const baseDelay = Math.max(1000, safeInterval / effectiveMult);
+        const cooldownRemaining = Math.max(0, (rateLimitCooldownRef.current[key] || 0) - Date.now());
+        const delay = Math.max(baseDelay, cooldownRemaining);
         simulationTimersRef.current[key] = setTimeout(executeTrackerStep, delay);
       }
     });
-  }, [trackers, config.serverUrl, config.interval, config.speedMultiplier, config.isLooping, addLog]);
+  }, [trackers, config.serverUrl, config.interval, config.speedMultiplier, config.isLooping, lastTxTelemetry, addLog]);
 
   const toggleLanguage = () => {
     setLang(prev => prev === 'pl' ? 'en' : 'pl');
@@ -2161,6 +2252,7 @@ const App: React.FC = () => {
             <ServerConfigTab
               config={config}
               activeTestDeviceId={activeTestDeviceId}
+              lastTxTelemetry={lastTxTelemetry}
               onChangeConfig={setConfig}
               onApplyServerUrl={handleApplyServerUrl}
               onShareConfig={handleShareConfig}

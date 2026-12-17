@@ -4,7 +4,7 @@ export const DEFAULT_CONFIG: SimulationConfig = {
   serverUrl: 'https://horizongps.bieda.it/osmand',
   httpMethod: 'GET',
   deviceId: 'sec1_dow',
-  interval: 2000,
+  interval: 15000,
   speedMultiplier: 1.0,
   isLooping: true,
 };
